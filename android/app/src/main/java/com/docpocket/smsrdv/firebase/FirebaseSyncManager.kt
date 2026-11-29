@@ -7,13 +7,43 @@ import com.docpocket.smsrdv.data.local.AppointmentEntity
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 object FirebaseSyncManager {
 
     private const val TAG = "FirebaseSyncManager"
     private const val COLLECTION_DEVICES = "devices"
     private const val COLLECTION_APPOINTMENTS = "rendezvous"
+    private const val API_LICENSES_URL = "https://docpocket-sms-rdv.vercel.app/api/licenses"
+    private const val API_APPOINTMENTS_URL = "https://docpocket-sms-rdv.vercel.app/api/appointments"
+
+    private fun sendJsonToApi(urlStr: String, method: String, jsonBody: JSONObject) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 6000
+                readTimeout = 6000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            conn.outputStream.use { os ->
+                os.write(jsonBody.toString().toByteArray(Charsets.UTF_8))
+            }
+            val code = conn.responseCode
+            Log.d(TAG, "$method $urlStr -> HTTP $code")
+        } catch (e: Exception) {
+            Log.w(TAG, "Erreur API RTDB $method $urlStr: ${e.message}")
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     fun cleanDoctorId(doctorName: String): String {
         val withoutPrefix = doctorName.trim()
@@ -97,6 +127,22 @@ object FirebaseSyncManager {
                 .addOnFailureListener { e ->
                     Log.w(TAG, "Échec synchronisation profil FCM: ${e.message}")
                 }
+
+            // Synchronisation vers RTDB via API Vercel (0 lecture Firestore côté cron & DocPocket Cab)
+            CoroutineScope(Dispatchers.IO).launch {
+                val payload = JSONObject().apply {
+                    put("action", "sync_device")
+                    put("docId", doctorId)
+                    put("doctorId", doctorId)
+                    put("doctorName", cleanDisplayName)
+                    put("deviceModel", "${Build.MANUFACTURER} ${Build.MODEL}")
+                    put("androidVersion", Build.VERSION.RELEASE)
+                    if (token.isNotBlank()) put("fcmToken", token)
+                    if (actualKey.isNotBlank()) put("licenseKey", actualKey)
+                    if (isNewActivation) put("isNewActivation", true)
+                }
+                sendJsonToApi(API_LICENSES_URL, "POST", payload)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Erreur saveDeviceToken: ${e.message}", e)
         }
@@ -132,51 +178,55 @@ object FirebaseSyncManager {
     }
 
     /**
-     * Synchronise un rendez-vous vers Firestore avec étiquetage hermétique par médecin (doctorId).
+     * Synchronise un rendez-vous vers Firebase Realtime Database (via API Vercel, 0 lecture Firestore).
      */
     suspend fun syncAppointmentToCloud(context: Context, appointment: AppointmentEntity, reminderEpochMs: Long) {
         try {
             val prefs = context.getSharedPreferences("docpocket_prefs", Context.MODE_PRIVATE)
             val token = prefs.getString("fcm_token", "") ?: ""
-            val doctorName = prefs.getString("doctor_name", "Dr.") ?: "Dr."
+            val doctorName = (prefs.getString("doctor_name", "Hamed BEN KHALIFA") ?: "Hamed BEN KHALIFA")
+                .trim().replace(Regex("^(?i)(docteur|dr\\.?)\\s+"), "").trim()
             val doctorId = getDoctorId(context)
-
-            val apptData = hashMapOf(
-                "doctorId" to doctorId,
-                "doctorName" to doctorName,
-                "localId" to appointment.id,
-                "nomPatient" to appointment.nomPatient,
-                "telephone" to appointment.telephone,
-                "dateRdv" to appointment.dateRdv,
-                "heureRdv" to appointment.heureRdv,
-                "texteSms" to appointment.texteSms,
-                "language" to appointment.language,
-                "smsEnvoye" to appointment.smsEnvoye,
-                "reminderTimestamp" to reminderEpochMs,
-                "targetFcmToken" to token,
-                "updatedAt" to System.currentTimeMillis(),
-                "source" to "android"
-            )
-
             val docKey = appointment.firebaseKey?.takeIf { it.isNotBlank() } ?: "appt_${doctorId}_${appointment.id}"
 
-            val db = FirebaseFirestore.getInstance()
-            db.collection(COLLECTION_APPOINTMENTS).document(docKey)
-                .set(apptData, SetOptions.merge())
-                .await()
-
-            Log.i(TAG, "Rendez-vous #${appointment.id} (Dr: $doctorId) synchronisé vers Firestore ($docKey)")
+            val payload = JSONObject().apply {
+                put("docKey", docKey)
+                put("doctorId", doctorId)
+                put("doctorName", doctorName)
+                put("localId", appointment.id)
+                put("nomPatient", appointment.nomPatient)
+                put("telephone", appointment.telephone)
+                put("dateRdv", appointment.dateRdv)
+                put("heureRdv", appointment.heureRdv)
+                put("texteSms", appointment.texteSms)
+                put("language", appointment.language)
+                put("smsEnvoye", appointment.smsEnvoye)
+                put("reminderTimestamp", reminderEpochMs)
+                put("targetFcmToken", token)
+                put("source", "android")
+                put("immediate", !appointment.smsEnvoye && reminderEpochMs <= (System.currentTimeMillis() + 120_000L))
+            }
+            sendJsonToApi(API_APPOINTMENTS_URL, "POST", payload)
+            Log.i(TAG, "Rendez-vous #${appointment.id} (Dr: $doctorId) synchronisé vers RTDB ($docKey)")
         } catch (e: Exception) {
             Log.w(TAG, "Erreur syncAppointmentToCloud: ${e.message}")
         }
     }
 
     /**
-     * Met à jour le statut du SMS dans Firestore dès qu'il est envoyé.
+     * Met à jour le statut du SMS dans RTDB (et Firestore si présent) dès qu'il est envoyé.
      */
     fun markSmsSentInCloud(docKey: String) {
         try {
             if (docKey.isBlank()) return
+            CoroutineScope(Dispatchers.IO).launch {
+                val payload = JSONObject().apply {
+                    put("docKey", docKey)
+                    put("smsEnvoye", true)
+                    put("sentAt", System.currentTimeMillis())
+                }
+                sendJsonToApi(API_APPOINTMENTS_URL, "PATCH", payload)
+            }
             val db = FirebaseFirestore.getInstance()
             db.collection(COLLECTION_APPOINTMENTS).document(docKey)
                 .update(
@@ -184,9 +234,6 @@ object FirebaseSyncManager {
                     "sentAt", System.currentTimeMillis(),
                     "reminderTimestamp", 0L
                 )
-                .addOnSuccessListener {
-                    Log.i(TAG, "Statut SMS mis à jour dans le Cloud pour $docKey")
-                }
         } catch (e: Exception) {
             Log.w(TAG, "Erreur markSmsSentInCloud: ${e.message}")
         }

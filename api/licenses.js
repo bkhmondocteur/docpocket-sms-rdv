@@ -2,8 +2,8 @@ const {
     PROJECT_ID,
     getServiceAccount,
     getAccessToken,
+    rtdbRequest,
     firestoreRequest,
-    listAllDocs,
     computeLicenseKey
 } = require('./_firebase');
 
@@ -13,14 +13,12 @@ function setCors(res) {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
 
-function serializeDoctor(doc) {
-    const docId = doc.name.split('/').pop();
-    const f = doc.fields || {};
-    const doctorId = f.doctorId?.stringValue || docId;
-    const doctorName = f.doctorName?.stringValue || doctorId;
-    const storedKey = f.licenseKey?.stringValue || '';
+function serializeDoctor(docId, d) {
+    const doctorId = d.doctorId || docId;
+    const doctorName = d.doctorName || doctorId;
+    const storedKey = d.licenseKey || '';
     const calculatedKey = computeLicenseKey(doctorName);
-    const isLicensed = f.isLicensed?.booleanValue !== false && f.licenseActive?.booleanValue !== false;
+    const isLicensed = d.isLicensed !== false && d.licenseActive !== false;
 
     return {
         docId,
@@ -29,12 +27,13 @@ function serializeDoctor(doc) {
         licenseKey: storedKey || calculatedKey,
         calculatedKey,
         isLicensed,
-        deviceModel: f.deviceModel?.stringValue || '',
-        androidVersion: f.androidVersion?.stringValue || '',
-        hasFcmToken: Boolean(f.fcmToken?.stringValue),
-        lastUpdated: Number(f.lastUpdated?.integerValue || 0),
-        licenseActivatedAt: Number(f.licenseActivatedAt?.integerValue || 0),
-        revokedAt: Number(f.revokedAt?.integerValue || 0)
+        fcmToken: d.fcmToken || '',
+        deviceModel: d.deviceModel || '',
+        androidVersion: d.androidVersion || '',
+        hasFcmToken: Boolean(d.fcmToken),
+        lastUpdated: Number(d.lastUpdated || 0),
+        licenseActivatedAt: Number(d.licenseActivatedAt || 0),
+        revokedAt: Number(d.revokedAt || 0)
     };
 }
 
@@ -47,16 +46,20 @@ module.exports = async function handler(req, res) {
     try {
         const key = getServiceAccount();
         const token = await getAccessToken(key);
-        const basePath = `/v1/projects/${PROJECT_ID}/databases/(default)/documents/devices`;
+        const fsBasePath = `/v1/projects/${PROJECT_ID}/databases/(default)/documents/devices`;
 
         if (req.method === 'GET') {
-            const docs = await listAllDocs(token, 'devices');
-            const doctors = docs
-                .map(serializeDoctor)
+            // Lecture 100% RTDB -> 0 lecture Firestore consommée !
+            const rtdbRes = await rtdbRequest(token, 'GET', '/devices.json');
+            const devsObj = rtdbRes.data || {};
+            const doctors = Object.entries(devsObj)
+                .filter(([, v]) => v && typeof v === 'object')
+                .map(([docId, v]) => serializeDoctor(docId, v))
                 .sort((a, b) => (b.lastUpdated || 0) - (a.lastUpdated || 0));
 
             return res.status(200).json({
                 success: true,
+                storage: 'rtdb',
                 count: doctors.length,
                 doctors
             });
@@ -75,12 +78,39 @@ module.exports = async function handler(req, res) {
                 return res.status(400).json({ success: false, error: 'doctorId invalide.' });
             }
 
+            if (action === 'sync_device') {
+                const now = Date.now();
+                const patchObj = {
+                    doctorId: docId,
+                    lastUpdated: now
+                };
+                if (body.doctorName) patchObj.doctorName = String(body.doctorName);
+                if (body.fcmToken) patchObj.fcmToken = String(body.fcmToken);
+                if (body.deviceModel) patchObj.deviceModel = String(body.deviceModel);
+                if (body.androidVersion) patchObj.androidVersion = String(body.androidVersion);
+                if (body.licenseKey) patchObj.licenseKey = String(body.licenseKey);
+                if (body.isNewActivation) {
+                    patchObj.isLicensed = true;
+                    patchObj.licenseActive = true;
+                    patchObj.revokedAt = 0;
+                    patchObj.licenseActivatedAt = now;
+                }
+                await rtdbRequest(token, 'PATCH', `/devices/${encodeURIComponent(docId)}.json`, patchObj);
+                return res.status(200).json({ success: true, action: 'sync_device', docId });
+            }
+
             if (action === 'revoke') {
                 const now = Date.now();
-                const patch = await firestoreRequest(
+                await rtdbRequest(token, 'PATCH', `/devices/${encodeURIComponent(docId)}.json`, {
+                    isLicensed: false,
+                    licenseActive: false,
+                    revokedAt: now
+                });
+                // Réplication vers Firestore pour le listener temps réel Android (non bloquant si quota)
+                firestoreRequest(
                     token,
                     'PATCH',
-                    `${basePath}/${encodeURIComponent(docId)}?updateMask.fieldPaths=isLicensed&updateMask.fieldPaths=licenseActive&updateMask.fieldPaths=revokedAt`,
+                    `${fsBasePath}/${encodeURIComponent(docId)}?updateMask.fieldPaths=isLicensed&updateMask.fieldPaths=licenseActive&updateMask.fieldPaths=revokedAt`,
                     {
                         fields: {
                             isLicensed: { booleanValue: false },
@@ -88,10 +118,7 @@ module.exports = async function handler(req, res) {
                             revokedAt: { integerValue: String(now) }
                         }
                     }
-                );
-                if (patch.statusCode >= 400) {
-                    return res.status(patch.statusCode).json({ success: false, error: JSON.stringify(patch.data) });
-                }
+                ).catch(() => {});
                 return res.status(200).json({ success: true, action: 'revoke', docId, revokedAt: now });
             }
 
@@ -99,7 +126,18 @@ module.exports = async function handler(req, res) {
                 const now = Date.now();
                 const doctorName = String(body.doctorName || '').trim();
                 const licenseKey = String(body.licenseKey || computeLicenseKey(doctorName)).trim();
-                const fields = {
+                const rtdbPatch = {
+                    doctorId: docId,
+                    isLicensed: true,
+                    licenseActive: true,
+                    revokedAt: 0,
+                    lastUpdated: now
+                };
+                if (doctorName) rtdbPatch.doctorName = doctorName;
+                if (licenseKey) rtdbPatch.licenseKey = licenseKey;
+                await rtdbRequest(token, 'PATCH', `/devices/${encodeURIComponent(docId)}.json`, rtdbPatch);
+
+                const fsFields = {
                     isLicensed: { booleanValue: true },
                     licenseActive: { booleanValue: true },
                     revokedAt: { integerValue: '0' },
@@ -107,31 +145,22 @@ module.exports = async function handler(req, res) {
                 };
                 const masks = ['isLicensed', 'licenseActive', 'revokedAt', 'lastUpdated'];
                 if (licenseKey) {
-                    fields.licenseKey = { stringValue: licenseKey };
+                    fsFields.licenseKey = { stringValue: licenseKey };
                     masks.push('licenseKey');
                 }
-                const maskQuery = masks.map(m => `updateMask.fieldPaths=${m}`).join('&');
-                const patch = await firestoreRequest(
+                firestoreRequest(
                     token,
                     'PATCH',
-                    `${basePath}/${encodeURIComponent(docId)}?${maskQuery}`,
-                    { fields }
-                );
-                if (patch.statusCode >= 400) {
-                    return res.status(patch.statusCode).json({ success: false, error: JSON.stringify(patch.data) });
-                }
+                    `${fsBasePath}/${encodeURIComponent(docId)}?${masks.map(m => `updateMask.fieldPaths=${m}`).join('&')}`,
+                    { fields: fsFields }
+                ).catch(() => {});
+
                 return res.status(200).json({ success: true, action: 'activate', docId });
             }
 
             if (action === 'delete') {
-                const del = await firestoreRequest(
-                    token,
-                    'DELETE',
-                    `${basePath}/${encodeURIComponent(docId)}`
-                );
-                if (del.statusCode >= 400) {
-                    return res.status(del.statusCode).json({ success: false, error: JSON.stringify(del.data) });
-                }
+                await rtdbRequest(token, 'DELETE', `/devices/${encodeURIComponent(docId)}.json`);
+                firestoreRequest(token, 'DELETE', `${fsBasePath}/${encodeURIComponent(docId)}`).catch(() => {});
                 return res.status(200).json({ success: true, action: 'delete', docId });
             }
 

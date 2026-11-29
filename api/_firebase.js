@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 
 const PROJECT_ID = 'docpocket-rdv';
+const RTDB_HOST = 'docpocket-rdv-default-rtdb.europe-west1.firebasedatabase.app';
 const SECRET_SALT = 'MEDWIN_SEC_2026';
 const DEFAULT_TIMEOUT_MS = 8000;
 
@@ -62,7 +63,13 @@ function getAccessToken(key) {
         const header = { alg: 'RS256', typ: 'JWT' };
         const claimSet = {
             iss: key.client_email,
-            scope: 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
+            scope: [
+                'https://www.googleapis.com/auth/cloud-platform',
+                'https://www.googleapis.com/auth/firebase.messaging',
+                'https://www.googleapis.com/auth/datastore',
+                'https://www.googleapis.com/auth/firebase.database',
+                'https://www.googleapis.com/auth/userinfo.email'
+            ].join(' '),
             aud: 'https://oauth2.googleapis.com/token',
             exp: now + 3600,
             iat: now
@@ -101,11 +108,48 @@ function getAccessToken(key) {
                 }
             });
         });
-        req.on('timeout', () => {
-            req.destroy(new Error('Timeout auth Google OAuth2'));
-        });
+        req.on('timeout', () => req.destroy(new Error('Timeout auth Google OAuth2')));
         req.on('error', reject);
         req.write(postData);
+        req.end();
+    });
+}
+
+function rtdbRequest(token, method, rtdbPath, bodyObj = null) {
+    return new Promise((resolve, reject) => {
+        const cleanPath = rtdbPath.startsWith('/') ? rtdbPath : `/${rtdbPath}`;
+        const sep = cleanPath.includes('?') ? '&' : '?';
+        const fullPath = `${cleanPath}${sep}access_token=${encodeURIComponent(token)}`;
+        const body = bodyObj !== null ? JSON.stringify(bodyObj) : null;
+        const headers = {};
+        if (body !== null) {
+            headers['Content-Type'] = 'application/json';
+            headers['Content-Length'] = Buffer.byteLength(body);
+        }
+
+        const req = https.request({
+            hostname: RTDB_HOST,
+            path: fullPath,
+            method,
+            timeout: DEFAULT_TIMEOUT_MS,
+            headers
+        }, res => {
+            let d = '';
+            res.on('data', c => d += c);
+            res.on('end', () => {
+                let parsed = null;
+                if (d && d !== 'null') {
+                    try { parsed = JSON.parse(d); } catch (_) { parsed = { raw: d }; }
+                }
+                if (res.statusCode >= 400) {
+                    return reject(new Error(`RTDB ${method} ${cleanPath} (${res.statusCode}): ${d}`));
+                }
+                resolve({ statusCode: res.statusCode, data: parsed });
+            });
+        });
+        req.on('timeout', () => req.destroy(new Error(`Timeout RTDB ${method} ${cleanPath}`)));
+        req.on('error', reject);
+        if (body !== null) req.write(body);
         req.end();
     });
 }
@@ -135,9 +179,7 @@ function firestoreRequest(token, method, apiPath, bodyObj) {
                 resolve({ statusCode: res.statusCode, data: parsed });
             });
         });
-        req.on('timeout', () => {
-            req.destroy(new Error(`Timeout Firestore ${method} ${apiPath}`));
-        });
+        req.on('timeout', () => req.destroy(new Error(`Timeout Firestore ${method} ${apiPath}`)));
         req.on('error', reject);
         if (body) req.write(body);
         req.end();
@@ -167,50 +209,79 @@ async function listAllDocs(token, collection) {
     return docs;
 }
 
-/**
- * Requête ciblée Firestore : ne lit QUE les RDV dont 0 < reminderTimestamp <= maxTimestampMs.
- * Utilise un seul champ indexé automatiquement -> 1 seule lecture facturée s'il n'y a rien à envoyer !
- */
-async function queryDueAppointments(token, maxTimestampMs) {
-    const res = await firestoreRequest(
-        token,
-        'POST',
-        `/v1/projects/${PROJECT_ID}/databases/(default)/documents:runQuery`,
-        {
-            structuredQuery: {
-                from: [{ collectionId: 'rendezvous' }],
-                where: {
-                    compositeFilter: {
-                        op: 'AND',
-                        filters: [
-                            {
-                                fieldFilter: {
-                                    field: { fieldPath: 'reminderTimestamp' },
-                                    op: 'GREATER_THAN',
-                                    value: { integerValue: '0' }
-                                }
-                            },
-                            {
-                                fieldFilter: {
-                                    field: { fieldPath: 'reminderTimestamp' },
-                                    op: 'LESS_THAN_OR_EQUAL',
-                                    value: { integerValue: String(Math.floor(maxTimestampMs)) }
-                                }
-                            }
-                        ]
-                    }
+function sendFcmPush(token, appt, docId, targetFcmToken) {
+    return new Promise((resolve, reject) => {
+        const payload = {
+            message: {
+                token: targetFcmToken,
+                android: {
+                    priority: 'HIGH',
+                    ttl: '3600s'
                 },
-                limit: 100
+                data: {
+                    action: 'SEND_SMS',
+                    appointmentId: String(appt.localId || 0),
+                    telephone: String(appt.telephone || ''),
+                    nomPatient: String(appt.nomPatient || ''),
+                    texteSms: String(appt.texteSms || ''),
+                    dateRdv: String(appt.dateRdv || ''),
+                    heureRdv: String(appt.heureRdv || ''),
+                    language: String(appt.language || 'fr'),
+                    doctorId: String(appt.doctorId || ''),
+                    doctorName: String(appt.doctorName || ''),
+                    firebaseKey: String(docId || '')
+                }
             }
-        }
-    );
+        };
 
-    if (res.statusCode >= 400) {
-        throw new Error(`Firestore runQuery rendezvous (${res.statusCode}): ${JSON.stringify(res.data)}`);
+        const postData = JSON.stringify(payload);
+        const req = https.request({
+            hostname: 'fcm.googleapis.com',
+            path: `/v1/projects/${PROJECT_ID}/messages:send`,
+            method: 'POST',
+            timeout: DEFAULT_TIMEOUT_MS,
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(postData)
+            }
+        }, res => {
+            let body = '';
+            res.on('data', d => body += d);
+            res.on('end', () => {
+                if (res.statusCode === 200) resolve(JSON.parse(body));
+                else reject(new Error(`FCM ${res.statusCode}: ${body}`));
+            });
+        });
+        req.on('timeout', () => req.destroy(new Error('Timeout FCM push')));
+        req.on('error', reject);
+        req.write(postData);
+        req.end();
+    });
+}
+
+function parseAppointmentTimestamp(dateStr, timeStr) {
+    if (!dateStr) return null;
+    const cleanDate = String(dateStr).trim();
+    const cleanTime = String(timeStr || '09:00').trim();
+    const [hours, minutes] = cleanTime.split(':').map(n => parseInt(n, 10) || 0);
+    const localOffsetMs = 60 * 60 * 1000; // UTC+1 (Africa/Tunis)
+
+    let m = cleanDate.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (m) {
+        return Date.UTC(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10), hours, minutes, 0) - localOffsetMs;
     }
 
-    if (!Array.isArray(res.data)) return [];
-    return res.data.filter(item => item && item.document).map(item => item.document);
+    m = cleanDate.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+    if (m) {
+        return Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10), hours, minutes, 0) - localOffsetMs;
+    }
+
+    return null;
+}
+
+function normalizeDoctorId(id) {
+    return String(id || '').trim().toLowerCase().replace(/^(docteur_|dr_)/, '');
 }
 
 function computeLicenseKey(doctorName) {
@@ -223,10 +294,14 @@ function computeLicenseKey(doctorName) {
 
 module.exports = {
     PROJECT_ID,
+    RTDB_HOST,
     getServiceAccount,
     getAccessToken,
+    rtdbRequest,
     firestoreRequest,
     listAllDocs,
-    queryDueAppointments,
+    sendFcmPush,
+    parseAppointmentTimestamp,
+    normalizeDoctorId,
     computeLicenseKey
 };
