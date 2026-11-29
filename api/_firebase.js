@@ -5,6 +5,9 @@ const path = require('path');
 
 const PROJECT_ID = 'docpocket-rdv';
 const SECRET_SALT = 'MEDWIN_SEC_2026';
+const DEFAULT_TIMEOUT_MS = 8000;
+
+let cachedOAuth = { token: null, expiresAt: 0 };
 
 function formatPrivateKey(rawKey) {
     if (!rawKey) return '';
@@ -49,8 +52,13 @@ function getServiceAccount() {
 }
 
 function getAccessToken(key) {
+    const nowMs = Date.now();
+    if (cachedOAuth.token && nowMs < cachedOAuth.expiresAt) {
+        return Promise.resolve(cachedOAuth.token);
+    }
+
     return new Promise((resolve, reject) => {
-        const now = Math.floor(Date.now() / 1000);
+        const now = Math.floor(nowMs / 1000);
         const header = { alg: 'RS256', typ: 'JWT' };
         const claimSet = {
             iss: key.client_email,
@@ -68,6 +76,7 @@ function getAccessToken(key) {
 
         const req = https.request('https://oauth2.googleapis.com/token', {
             method: 'POST',
+            timeout: DEFAULT_TIMEOUT_MS,
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
                 'Content-Length': Buffer.byteLength(postData)
@@ -78,12 +87,22 @@ function getAccessToken(key) {
             res.on('end', () => {
                 try {
                     const parsed = JSON.parse(d);
-                    if (parsed.access_token) resolve(parsed.access_token);
-                    else reject(new Error('Erreur auth Google: ' + d));
+                    if (parsed.access_token) {
+                        cachedOAuth = {
+                            token: parsed.access_token,
+                            expiresAt: nowMs + ((parsed.expires_in || 3600) - 300) * 1000
+                        };
+                        resolve(parsed.access_token);
+                    } else {
+                        reject(new Error('Erreur auth Google: ' + d));
+                    }
                 } catch (err) {
                     reject(new Error('Réponse auth Google invalide: ' + d));
                 }
             });
+        });
+        req.on('timeout', () => {
+            req.destroy(new Error('Timeout auth Google OAuth2'));
         });
         req.on('error', reject);
         req.write(postData);
@@ -103,6 +122,7 @@ function firestoreRequest(token, method, apiPath, bodyObj) {
             hostname: 'firestore.googleapis.com',
             path: apiPath,
             method,
+            timeout: DEFAULT_TIMEOUT_MS,
             headers
         }, res => {
             let d = '';
@@ -114,6 +134,9 @@ function firestoreRequest(token, method, apiPath, bodyObj) {
                 }
                 resolve({ statusCode: res.statusCode, data: parsed });
             });
+        });
+        req.on('timeout', () => {
+            req.destroy(new Error(`Timeout Firestore ${method} ${apiPath}`));
         });
         req.on('error', reject);
         if (body) req.write(body);
@@ -144,6 +167,52 @@ async function listAllDocs(token, collection) {
     return docs;
 }
 
+/**
+ * Requête ciblée Firestore : ne lit QUE les RDV dont 0 < reminderTimestamp <= maxTimestampMs.
+ * Utilise un seul champ indexé automatiquement -> 1 seule lecture facturée s'il n'y a rien à envoyer !
+ */
+async function queryDueAppointments(token, maxTimestampMs) {
+    const res = await firestoreRequest(
+        token,
+        'POST',
+        `/v1/projects/${PROJECT_ID}/databases/(default)/documents:runQuery`,
+        {
+            structuredQuery: {
+                from: [{ collectionId: 'rendezvous' }],
+                where: {
+                    compositeFilter: {
+                        op: 'AND',
+                        filters: [
+                            {
+                                fieldFilter: {
+                                    field: { fieldPath: 'reminderTimestamp' },
+                                    op: 'GREATER_THAN',
+                                    value: { integerValue: '0' }
+                                }
+                            },
+                            {
+                                fieldFilter: {
+                                    field: { fieldPath: 'reminderTimestamp' },
+                                    op: 'LESS_THAN_OR_EQUAL',
+                                    value: { integerValue: String(Math.floor(maxTimestampMs)) }
+                                }
+                            }
+                        ]
+                    }
+                },
+                limit: 100
+            }
+        }
+    );
+
+    if (res.statusCode >= 400) {
+        throw new Error(`Firestore runQuery rendezvous (${res.statusCode}): ${JSON.stringify(res.data)}`);
+    }
+
+    if (!Array.isArray(res.data)) return [];
+    return res.data.filter(item => item && item.document).map(item => item.document);
+}
+
 function computeLicenseKey(doctorName) {
     const nameClean = String(doctorName || '').trim().toUpperCase();
     if (!nameClean) return '';
@@ -158,5 +227,6 @@ module.exports = {
     getAccessToken,
     firestoreRequest,
     listAllDocs,
+    queryDueAppointments,
     computeLicenseKey
 };

@@ -179,7 +179,11 @@ object FirebaseSyncManager {
             if (docKey.isBlank()) return
             val db = FirebaseFirestore.getInstance()
             db.collection(COLLECTION_APPOINTMENTS).document(docKey)
-                .update("smsEnvoye", true, "sentAt", System.currentTimeMillis())
+                .update(
+                    "smsEnvoye", true,
+                    "sentAt", System.currentTimeMillis(),
+                    "reminderTimestamp", 0L
+                )
                 .addOnSuccessListener {
                     Log.i(TAG, "Statut SMS mis à jour dans le Cloud pour $docKey")
                 }
