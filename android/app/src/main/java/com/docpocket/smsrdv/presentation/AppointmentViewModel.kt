@@ -7,13 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.docpocket.smsrdv.data.local.AppDatabase
 import com.docpocket.smsrdv.data.local.AppointmentEntity
 import com.docpocket.smsrdv.sms.SmsSender
+import com.docpocket.smsrdv.worker.ReminderScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Locale
 
 class AppointmentViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -143,6 +141,8 @@ class AppointmentViewModel(application: Application) : AndroidViewModel(applicat
             appointmentDao.updateAppointment(updatedAppointment.copy(synced = synced))
             if (!newSmsStatus) {
                 scheduleExactReminders(id, dateRdv, heureRdv)
+            } else {
+                ReminderScheduler.cancelAppointmentReminders(getApplication(), id)
             }
             com.docpocket.smsrdv.backup.BackupManager.performAutoBackup(getApplication())
         }
@@ -159,154 +159,25 @@ class AppointmentViewModel(application: Application) : AndroidViewModel(applicat
             }
 
             appointmentDao.deleteAppointment(id)
-            val context = getApplication<Application>()
-            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-            
-            val intent = android.content.Intent(context, com.docpocket.smsrdv.worker.SmsAlarmReceiver::class.java).apply {
-                putExtra("appointment_id", id)
-            }
-            
-            val pendingIntent48h = android.app.PendingIntent.getBroadcast(
-                context, id * 100 + 48, intent,
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            alarmManager.cancel(pendingIntent48h)
-
-            val oldIntent1 = android.app.PendingIntent.getBroadcast(
-                context, id * 10 + 1, intent,
-                android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            oldIntent1?.let { alarmManager.cancel(it) }
-
-            val oldIntent2 = android.app.PendingIntent.getBroadcast(
-                context, id * 10 + 2, intent,
-                android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            oldIntent2?.let { alarmManager.cancel(it) }
-
-            try {
-                androidx.work.WorkManager.getInstance(context).cancelUniqueWork("reminder_exact_$id")
-            } catch (_: Exception) {}
+            ReminderScheduler.cancelAppointmentReminders(getApplication(), id)
 
             com.docpocket.smsrdv.backup.BackupManager.performAutoBackup(getApplication())
         }
     }
 
-    private fun parseAppointmentDateTime(dateStr: String, timeStr: String): java.util.Date? {
-        val cleanDate = dateStr.trim()
-        val cleanTime = timeStr.trim().ifEmpty { "09:00" }
-        val formats = listOf(
-            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        )
-        for (f in formats) {
-            try {
-                val d = f.parse("$cleanDate $cleanTime")
-                if (d != null) return d
-            } catch (e: Exception) {}
-        }
-        return null
-    }
+    private fun parseAppointmentDateTime(dateStr: String, timeStr: String): java.util.Date? =
+        ReminderScheduler.parseAppointmentDateTime(dateStr, timeStr)
 
     private fun scheduleExactReminders(id: Int, dateRdv: String, heureRdv: String) {
         val context = getApplication<Application>()
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
-        val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
-        
-        val intent = android.content.Intent(context, com.docpocket.smsrdv.worker.SmsAlarmReceiver::class.java).apply {
-            putExtra("appointment_id", id)
-        }
-
-        val pendingIntent48h = android.app.PendingIntent.getBroadcast(
-            context, id, intent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or (if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
-        )
-
-        alarmManager.cancel(pendingIntent48h)
-
-        val oldIntent1 = android.app.PendingIntent.getBroadcast(
-            context, id * 10 + 1, intent,
-            android.app.PendingIntent.FLAG_NO_CREATE or (if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
-        )
-        oldIntent1?.let { alarmManager.cancel(it) }
-
-        val oldIntent2 = android.app.PendingIntent.getBroadcast(
-            context, id * 10 + 2, intent,
-            android.app.PendingIntent.FLAG_NO_CREATE or (if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) android.app.PendingIntent.FLAG_IMMUTABLE else 0)
-        )
-        oldIntent2?.let { alarmManager.cancel(it) }
-
         try {
-            val appointmentDate = parseAppointmentDateTime(dateRdv, heureRdv) ?: return
-            
-            val currentTime = System.currentTimeMillis()
-            val appointmentTime = appointmentDate.time
-
-            // Si le rendez-vous est déjà dans le passé, on ne programme jamais d'alarme !
-            if (appointmentTime <= currentTime) {
-                return
-            }
-
-            // Calcul de l'heure exacte de déclenchement du rappel
-            val timeReminder = appointmentTime - (reminderHours * 60 * 60 * 1000L)
-            
-            // Logique de ciblage :
-            // 1. Si le rappel (ex: H-48) est dans le futur : on programme à cette heure précise.
-            // 2. Si le délai de rappel est déjà dépassé mais que le RDV est dans le futur : on programme à l'heure du RDV.
-            val targetAlarmTime = if (timeReminder > currentTime) {
-                timeReminder
-            } else {
-                appointmentTime
-            }
-
-            val showIntent = android.app.PendingIntent.getActivity(
-                context, 0,
-                android.content.Intent(context, com.docpocket.smsrdv.MainActivity::class.java),
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) android.app.PendingIntent.FLAG_IMMUTABLE else 0
-            )
-
-            try {
-                val alarmClockInfo = android.app.AlarmManager.AlarmClockInfo(targetAlarmTime, showIntent)
-                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent48h)
-                android.util.Log.i("AppointmentViewModel", "setAlarmClock armé pour RDV #$id le ${java.util.Date(targetAlarmTime)}")
-                val timeFormatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(targetAlarmTime))
-                android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    try {
-                        android.widget.Toast.makeText(context, "⏰ Réveil programmé pour $timeFormatted. Vous pouvez verrouiller l'écran.", android.widget.Toast.LENGTH_LONG).show()
-                    } catch (e: Exception) {}
-                }
-            } catch (e: Exception) {
-                try {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                        alarmManager.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, targetAlarmTime, pendingIntent48h)
-                    } else {
-                        alarmManager.setExact(android.app.AlarmManager.RTC_WAKEUP, targetAlarmTime, pendingIntent48h)
-                    }
-                } catch (secEx: SecurityException) {
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                        alarmManager.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, targetAlarmTime, pendingIntent48h)
-                    }
-                }
-            }
-
-            // Secours système autonome WorkManager (JobScheduler) en plus de l'alarme exacte
-            try {
-                val delayMs = (targetAlarmTime - currentTime).coerceAtLeast(1000L)
-                val workRequest = androidx.work.OneTimeWorkRequestBuilder<com.docpocket.smsrdv.worker.ReminderWorker>()
-                    .setInitialDelay(delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .setInputData(androidx.work.workDataOf("appointment_id" to id))
-                    .build()
-                androidx.work.WorkManager.getInstance(context).enqueueUniqueWork(
-                    "reminder_exact_$id",
-                    androidx.work.ExistingWorkPolicy.REPLACE,
-                    workRequest
-                )
-            } catch (e: Exception) {
-                android.util.Log.w("AppointmentViewModel", "Erreur WorkManager ciblé: ${e.message}")
-            }
+            val targetAlarmTime = ReminderScheduler.scheduleAppointmentReminder(
+                context = context,
+                id = id,
+                dateRdv = dateRdv,
+                heureRdv = heureRdv,
+                showToast = true
+            ) ?: return
 
             // Synchronisation Cloud Firebase pour réveil FCM distant autonome (clé déterministe unique)
             viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -327,8 +198,11 @@ class AppointmentViewModel(application: Application) : AndroidViewModel(applicat
                     val savedAppt = appointmentDao.getAppointmentById(id)
                     if (savedAppt != null) {
                         val doctorId = com.docpocket.smsrdv.firebase.FirebaseSyncManager.getDoctorId(context)
-                        val deterministicKey = "appt_${doctorId}_${savedAppt.id}"
-                        appointmentDao.updateFirebaseKey(id, deterministicKey)
+                        val deterministicKey = savedAppt.firebaseKey?.takeIf { it.isNotBlank() }
+                            ?: "appt_${doctorId}_${savedAppt.id}"
+                        if (savedAppt.firebaseKey != deterministicKey) {
+                            appointmentDao.updateFirebaseKey(id, deterministicKey)
+                        }
                         val updatedAppt = savedAppt.copy(firebaseKey = deterministicKey)
                         com.docpocket.smsrdv.firebase.FirebaseSyncManager.syncAppointmentToCloud(context, updatedAppt, targetAlarmTime)
                     }
@@ -421,7 +295,9 @@ class AppointmentViewModel(application: Application) : AndroidViewModel(applicat
                                     synced = true
                                 )
                                 appointmentDao.updateAppointment(updatedAppointment)
-                                scheduleExactReminders(updatedAppointment.id, remoteAppt.dateRdv, remoteAppt.heureRdv)
+                                if (!updatedAppointment.smsEnvoye) {
+                                    scheduleExactReminders(updatedAppointment.id, remoteAppt.dateRdv, remoteAppt.heureRdv)
+                                }
                             } else {
                                 val newAppointment = remoteAppt.copy(
                                     id = 0,
@@ -430,7 +306,9 @@ class AppointmentViewModel(application: Application) : AndroidViewModel(applicat
                                 )
                                 
                                 val id = appointmentDao.insertAppointment(newAppointment).toInt()
-                                scheduleExactReminders(id, remoteAppt.dateRdv, remoteAppt.heureRdv)
+                                if (!newAppointment.smsEnvoye) {
+                                    scheduleExactReminders(id, remoteAppt.dateRdv, remoteAppt.heureRdv)
+                                }
                             }
                         }
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {

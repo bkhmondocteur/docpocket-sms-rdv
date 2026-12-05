@@ -6,14 +6,13 @@ import android.util.Log
 import com.docpocket.smsrdv.data.local.AppDatabase
 import com.docpocket.smsrdv.data.local.AppointmentEntity
 import com.docpocket.smsrdv.sms.SmsSender
+import com.docpocket.smsrdv.worker.ReminderScheduler
+import com.docpocket.smsrdv.worker.SendEligibility
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class DocPocketFcmService : FirebaseMessagingService() {
 
@@ -88,23 +87,26 @@ class DocPocketFcmService : FirebaseMessagingService() {
                         val dao = db.appointmentDao()
 
                         val currentTime = System.currentTimeMillis()
-                        val apptDateTime = parseAppointmentDateTime(dateRdv, heureRdv)
+                        val reminderHours = prefs.getInt("reminder_hours", 48).toLong().coerceAtLeast(1L)
+                        val apptDateTime = ReminderScheduler.parseAppointmentDateTime(dateRdv, heureRdv)
 
-                        // 1. PROTECTION STRICTE ANTI-RETARD : Si le RDV est déjà dépassé dans le temps, rejet catégorique
-                        if (apptDateTime != null && apptDateTime.time < (currentTime - 2 * 3600 * 1000L)) {
-                            Log.w(TAG, "Push FCM rejeté : Le RDV de '$patientName' ($dateRdv à $heureRdv) est dépassé dans le passé. Aucun SMS ne sera renvoyé.")
-                            if (cloudKey.isNotBlank()) {
-                                FirebaseSyncManager.markSmsSentInCloud(cloudKey)
+                        // 1. PROTECTION STRICTE TEMPORELLE : rejeter les RDV expirés (> 2h) ET les rappels trop précoces (avant H-48)
+                        if (dateRdv.isNotBlank()) {
+                            when (val payloadCheck = ReminderScheduler.evaluatePayloadEligibility(dateRdv, heureRdv, reminderHours, currentTime)) {
+                                is SendEligibility.Rejected -> {
+                                    Log.w(TAG, "Push FCM rejeté pour '$patientName' ($dateRdv $heureRdv) : ${payloadCheck.reason}")
+                                    if (!payloadCheck.isTooEarly && apptDateTime != null && cloudKey.isNotBlank()) {
+                                        FirebaseSyncManager.markSmsSentInCloud(cloudKey)
+                                    }
+                                    return@withTimeoutOrNull
+                                }
+                                is SendEligibility.Eligible -> {}
                             }
-                            return@withTimeoutOrNull
                         }
 
-                        // 2. Recherche anti-doublon multicritère (ID local, clé Cloud, ou Téléphone + Date)
+                        // 2. Recherche anti-doublon multicritère fiable (clé Cloud -> Téléphone+Date -> Nom+Date -> ID local vérifié)
                         var existing: AppointmentEntity? = null
-                        if (apptId > 0) {
-                            existing = dao.getAppointmentById(apptId)
-                        }
-                        if (existing == null && cloudKey.isNotBlank()) {
+                        if (cloudKey.isNotBlank()) {
                             existing = dao.getAppointmentByFirebaseKey(cloudKey)
                         }
                         if (existing == null && phone.isNotBlank() && dateRdv.isNotBlank()) {
@@ -113,14 +115,44 @@ class DocPocketFcmService : FirebaseMessagingService() {
                         if (existing == null && patientName.isNotBlank() && dateRdv.isNotBlank()) {
                             existing = dao.getAppointmentByNameAndDate(patientName, dateRdv)
                         }
+                        if (existing == null && apptId > 0) {
+                            val candidate = dao.getAppointmentById(apptId)
+                            if (candidate != null) {
+                                val sameDate = dateRdv.isBlank() || candidate.dateRdv.trim() == dateRdv.trim()
+                                val cleanCandidatePhone = candidate.telephone.filter { it.isDigit() }
+                                val cleanPayloadPhone = phone.filter { it.isDigit() }
+                                val samePhone = cleanPayloadPhone.isNotBlank() && cleanCandidatePhone == cleanPayloadPhone
+                                val sameName = candidate.nomPatient.trim().equals(patientName.trim(), ignoreCase = true)
+                                if (sameDate && (samePhone || sameName)) {
+                                    existing = candidate
+                                } else {
+                                    Log.w(
+                                        TAG,
+                                        "Collision d'ID local #$apptId ignorée : base=('${candidate.nomPatient}', ${candidate.dateRdv}) != push=('$patientName', $dateRdv)"
+                                    )
+                                }
+                            }
+                        }
 
-                        // 3. Vérification du statut déjà envoyé
+                        // 3. Vérification du statut déjà envoyé et de l'éligibilité du RDV trouvé
                         if (existing != null) {
                             if (existing.smsEnvoye) {
                                 Log.i(TAG, "RDV #${existing.id} ($patientName - $dateRdv) déjà marqué envoyé en base locale. Doublon annulé.")
                                 if (cloudKey.isNotBlank()) {
                                     FirebaseSyncManager.markSmsSentInCloud(cloudKey)
                                 }
+                                return@withTimeoutOrNull
+                            }
+
+                            val localCheck = ReminderScheduler.evaluateSendEligibility(
+                                appointment = existing,
+                                reminderHours = reminderHours,
+                                nowMs = currentTime,
+                                expectedDateRdv = dateRdv.ifBlank { null },
+                                expectedHeureRdv = heureRdv.ifBlank { null }
+                            )
+                            if (localCheck is SendEligibility.Rejected) {
+                                Log.w(TAG, "Push FCM bloqué sur entité locale #${existing.id} : ${localCheck.reason}")
                                 return@withTimeoutOrNull
                             }
 
@@ -177,25 +209,6 @@ class DocPocketFcmService : FirebaseMessagingService() {
                 wakeLock.release()
             }
         }
-    }
-
-    private fun parseAppointmentDateTime(dateStr: String, timeStr: String): Date? {
-        val cleanDate = dateStr.trim()
-        val cleanTime = timeStr.trim().ifEmpty { "09:00" }
-        val formats = listOf(
-            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        )
-        for (f in formats) {
-            try {
-                val d = f.parse("$cleanDate $cleanTime")
-                if (d != null) return d
-            } catch (_: Exception) {}
-        }
-        return null
     }
 
     companion object {

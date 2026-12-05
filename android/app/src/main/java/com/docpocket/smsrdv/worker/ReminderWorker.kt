@@ -6,9 +6,6 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.docpocket.smsrdv.data.local.AppDatabase
 import com.docpocket.smsrdv.sms.SmsSender
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class ReminderWorker(
     appContext: Context,
@@ -29,37 +26,64 @@ class ReminderWorker(
 
             val smsSender = SmsSender(applicationContext)
 
+            val prefs = applicationContext.getSharedPreferences("docpocket_prefs", Context.MODE_PRIVATE)
+            val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
+            val expectedDateRdv = inputData.getString("expected_date_rdv")
+            val expectedHeureRdv = inputData.getString("expected_heure_rdv")
+
             if (specificId != -1) {
+                // Vérification stricte de la date/heure AVANT tout verrou ou envoi
+                val appointment = dao.getAppointmentById(specificId)
+                if (appointment == null) {
+                    Log.w(TAG, "ReminderWorker ignoré : RDV #$specificId introuvable (probablement supprimé).")
+                    ReminderScheduler.cancelAppointmentReminders(applicationContext, specificId)
+                    return Result.success()
+                }
+                if (appointment.smsEnvoye) {
+                    Log.d(TAG, "RDV #$specificId déjà envoyé. Ignoré par ReminderWorker.")
+                    return Result.success()
+                }
+
+                val eligibility = ReminderScheduler.evaluateSendEligibility(
+                    appointment = appointment,
+                    reminderHours = reminderHours,
+                    expectedDateRdv = expectedDateRdv,
+                    expectedHeureRdv = expectedHeureRdv
+                )
+                if (eligibility is SendEligibility.Rejected) {
+                    Log.w(TAG, "ReminderWorker BLOQUÉ pour RDV #$specificId (${appointment.nomPatient}) : ${eligibility.reason}")
+                    if (eligibility.isTooEarly) {
+                        ReminderScheduler.scheduleAppointmentReminder(
+                            applicationContext,
+                            appointment.id,
+                            appointment.dateRdv,
+                            appointment.heureRdv,
+                            showToast = false
+                        )
+                    }
+                    return Result.success()
+                }
+
                 // Envoi d'un RDV spécifique avec verrou atomique
                 val claimed = dao.claimAppointmentForSending(specificId)
                 if (claimed > 0) {
-                    val appointment = dao.getAppointmentById(specificId)
-                    if (appointment != null) {
-                        smsSender.sendReminders(listOf(appointment)) { id ->
-                            dao.markSmsAsSent(id)
-                            appointment.firebaseKey?.let { key ->
-                                com.docpocket.smsrdv.firebase.FirebaseSyncManager.markSmsSentInCloud(key)
-                            }
+                    smsSender.sendReminders(listOf(appointment)) { id ->
+                        dao.markSmsAsSent(id)
+                        appointment.firebaseKey?.let { key ->
+                            com.docpocket.smsrdv.firebase.FirebaseSyncManager.markSmsSentInCloud(key)
                         }
-                        Log.i(TAG, "SMS spécifique envoyé pour RDV #$specificId")
                     }
+                    Log.i(TAG, "SMS spécifique envoyé pour RDV #$specificId (${appointment.dateRdv} ${appointment.heureRdv})")
                 } else {
                     Log.d(TAG, "RDV #$specificId déjà envoyé ou en cours. Ignoré par ReminderWorker.")
                 }
             } else {
                 // Scan global de secours pour tous les RDV arrivés à échéance (ex: 48h)
-                val prefs = applicationContext.getSharedPreferences("docpocket_prefs", Context.MODE_PRIVATE)
-                val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
                 val now = System.currentTimeMillis()
                 val unsent = dao.getUnsentAppointments()
 
                 val dueAppointments = unsent.filter { appt ->
-                    val dt = parseAppointmentDateTime(appt.dateRdv, appt.heureRdv)
-                    if (dt == null) false
-                    else {
-                        val reminderTime = dt.time - (reminderHours * 3600 * 1000L)
-                        now >= reminderTime && dt.time >= (now - 2 * 3600 * 1000L)
-                    }
+                    ReminderScheduler.evaluateSendEligibility(appt, reminderHours, now) is SendEligibility.Eligible
                 }
 
                 if (dueAppointments.isNotEmpty()) {
@@ -86,24 +110,5 @@ class ReminderWorker(
             Log.e(TAG, "Erreur lors de l'exécution de ReminderWorker: ${e.message}", e)
             Result.retry()
         }
-    }
-
-    private fun parseAppointmentDateTime(dateStr: String, timeStr: String): Date? {
-        val cleanDate = dateStr.trim()
-        val cleanTime = timeStr.trim().ifEmpty { "09:00" }
-        val formats = listOf(
-            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        )
-        for (f in formats) {
-            try {
-                val d = f.parse("$cleanDate $cleanTime")
-                if (d != null) return d
-            } catch (_: Exception) {}
-        }
-        return null
     }
 }

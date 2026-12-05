@@ -443,6 +443,10 @@ object BackupManager {
             }
 
             if (mode == RestoreMode.REPLACE) {
+                val oldList = dao.getAllAppointmentsList()
+                oldList.forEach { old ->
+                    com.docpocket.smsrdv.worker.ReminderScheduler.cancelAppointmentReminders(context, old.id)
+                }
                 dao.deleteAllAppointments()
                 dao.insertAppointments(restoredList)
             } else {
@@ -456,6 +460,17 @@ object BackupManager {
                     }
                 }
                 dao.insertAppointments(toInsert)
+            }
+
+            // Reprogrammer proprement toutes les alarmes futures après restauration
+            dao.getUnsentAppointments().forEach { appt ->
+                com.docpocket.smsrdv.worker.ReminderScheduler.scheduleAppointmentReminder(
+                    context,
+                    appt.id,
+                    appt.dateRdv,
+                    appt.heureRdv,
+                    showToast = false
+                )
             }
 
             // Déclencher une sauvegarde automatique pour synchroniser le nouvel état

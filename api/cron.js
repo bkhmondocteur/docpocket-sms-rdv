@@ -107,6 +107,12 @@ module.exports = async function handler(req, res) {
                 continue;
             }
 
+            // Sécurité anti-envoi prématuré (ex: RDV dans plusieurs semaines/mois avec reminderTimestamp corrompu)
+            const MAX_ADVANCE_MS = 14 * 24 * 3600 * 1000;
+            if (apptTimestamp && (apptTimestamp - now) > MAX_ADVANCE_MS) {
+                continue;
+            }
+
             const device = doctorId ? (devicesByDoctorId.get(doctorId) || devicesByDoctorId.get(normDoctorId)) : null;
             if (device && !device.isLicensed) {
                 revokedSkipped.push({ patient: appt.nomPatient || '', doctorId });

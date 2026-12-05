@@ -33,12 +33,6 @@ interface AppointmentDao {
     @Query("SELECT * FROM RendezVous ORDER BY dateRdv ASC, heureRdv ASC")
     fun getAllAppointments(): Flow<List<AppointmentEntity>>
 
-    @Query("SELECT * FROM RendezVous WHERE dateRdv <= :date AND smsEnvoye = 0")
-    suspend fun getAppointmentsForDateNotSent(date: String): List<AppointmentEntity>
-
-    @Query("SELECT * FROM RendezVous WHERE dateRdv >= :minDate AND dateRdv <= :maxDate AND smsEnvoye = 0 ORDER BY dateRdv ASC, heureRdv ASC")
-    suspend fun getAppointmentsForDateRangeNotSent(minDate: String, maxDate: String): List<AppointmentEntity>
-
     @Query("SELECT * FROM RendezVous WHERE smsEnvoye = 0 ORDER BY dateRdv ASC, heureRdv ASC")
     suspend fun getUnsentAppointments(): List<AppointmentEntity>
 

@@ -23,6 +23,8 @@ class SmsAlarmReceiver : BroadcastReceiver() {
             Log.e(TAG, "ID de rendez-vous manquant dans l'intent d'alarme")
             return
         }
+        val expectedDateRdv = intent.getStringExtra("expected_date_rdv")
+        val expectedHeureRdv = intent.getStringExtra("expected_heure_rdv")
 
         Log.i(TAG, "Alarme exacte RTC_WAKEUP déclenchée pour le RDV #$appointmentId")
 
@@ -42,22 +44,51 @@ class SmsAlarmReceiver : BroadcastReceiver() {
                 val database = AppDatabase.getDatabase(context.applicationContext)
                 val dao = database.appointmentDao()
 
+                val appointment = dao.getAppointmentById(appointmentId)
+                if (appointment == null) {
+                    Log.w(TAG, "Alarme ignorée : RDV #$appointmentId introuvable (probablement supprimé).")
+                    ReminderScheduler.cancelAppointmentReminders(context.applicationContext, appointmentId)
+                    return@launch
+                }
+
+                if (appointment.smsEnvoye) {
+                    Log.d(TAG, "RDV #$appointmentId déjà marqué envoyé. Doublon évité.")
+                    return@launch
+                }
+
+                val prefs = context.applicationContext.getSharedPreferences("docpocket_prefs", Context.MODE_PRIVATE)
+                val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
+                val eligibility = ReminderScheduler.evaluateSendEligibility(
+                    appointment = appointment,
+                    reminderHours = reminderHours,
+                    expectedDateRdv = expectedDateRdv,
+                    expectedHeureRdv = expectedHeureRdv
+                )
+                if (eligibility is SendEligibility.Rejected) {
+                    Log.w(TAG, "Alarme BLOQUÉE pour RDV #$appointmentId (${appointment.nomPatient}) : ${eligibility.reason}")
+                    if (eligibility.isTooEarly) {
+                        ReminderScheduler.scheduleAppointmentReminder(
+                            context.applicationContext,
+                            appointment.id,
+                            appointment.dateRdv,
+                            appointment.heureRdv,
+                            showToast = false
+                        )
+                    }
+                    return@launch
+                }
+
                 // Verrou atomique SQLite pour interdire tout doublon
                 val claimed = dao.claimAppointmentForSending(appointmentId)
                 if (claimed > 0) {
-                    val appointment = dao.getAppointmentById(appointmentId)
-                    if (appointment != null) {
-                        Log.i(TAG, "Envoi exclusif du rappel pour le patient: ${appointment.nomPatient}")
-                        val smsSender = SmsSender(context.applicationContext)
-                        smsSender.sendReminders(listOf(appointment)) { id ->
-                            dao.markSmsAsSent(id)
-                            appointment.firebaseKey?.let { key ->
-                                com.docpocket.smsrdv.firebase.FirebaseSyncManager.markSmsSentInCloud(key)
-                            }
-                            Log.i(TAG, "Rendez-vous #$id validé envoyé dans la base")
+                    Log.i(TAG, "Envoi exclusif du rappel pour le patient: ${appointment.nomPatient} (${appointment.dateRdv} ${appointment.heureRdv})")
+                    val smsSender = SmsSender(context.applicationContext)
+                    smsSender.sendReminders(listOf(appointment)) { id ->
+                        dao.markSmsAsSent(id)
+                        appointment.firebaseKey?.let { key ->
+                            com.docpocket.smsrdv.firebase.FirebaseSyncManager.markSmsSentInCloud(key)
                         }
-                    } else {
-                        Log.w(TAG, "RDV #$appointmentId introuvable dans la base locale.")
+                        Log.i(TAG, "Rendez-vous #$id validé envoyé dans la base")
                     }
                 } else {
                     Log.d(TAG, "RDV #$appointmentId déjà réclamé ou expédié par un autre processus. Doublon évité avec succès !")

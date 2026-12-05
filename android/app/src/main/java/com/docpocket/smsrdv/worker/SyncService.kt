@@ -120,7 +120,7 @@ class SyncService : Service() {
                 val unsent = dao.getUnsentAppointments()
                 Log.d(TAG, "Reprogrammation des alarmes pour ${unsent.size} RDV non envoyés")
                 for (appt in unsent) {
-                    scheduleExactReminders(appt.id, appt.dateRdv, appt.heureRdv)
+                    ReminderScheduler.scheduleAppointmentReminder(applicationContext, appt.id, appt.dateRdv, appt.heureRdv, showToast = false)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Erreur lors de la reprogrammation des alarmes: ${e.message}", e)
@@ -164,7 +164,9 @@ class SyncService : Service() {
                                 if (existing == null) {
                                     val newAppt = remoteAppt.copy(id = 0, firebaseKey = key, synced = true)
                                     val id = dao.insertAppointment(newAppt).toInt()
-                                    scheduleExactReminders(id, remoteAppt.dateRdv, remoteAppt.heureRdv)
+                                    if (!remoteAppt.smsEnvoye) {
+                                        ReminderScheduler.scheduleAppointmentReminder(applicationContext, id, remoteAppt.dateRdv, remoteAppt.heureRdv, showToast = false)
+                                    }
                                 }
                             }
                         }
@@ -187,14 +189,16 @@ class SyncService : Service() {
             val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
 
             val due = unsent.filter { appt ->
-                val dt = parseAppointmentDateTime(appt.dateRdv, appt.heureRdv)
+                val dt = ReminderScheduler.parseAppointmentDateTime(appt.dateRdv, appt.heureRdv)
                 if (dt == null) false
                 else {
                     val appointmentTime = dt.time
                     val reminderTime = appointmentTime - (reminderHours * 3600 * 1000L)
                     val targetReminderTime = if (reminderTime > (now - 60_000L)) reminderTime else appointmentTime
                     // Si l'heure cible est atteinte ET que le RDV n'est pas périmé depuis plus de 2 heures
-                    now >= targetReminderTime && appointmentTime >= (now - 2 * 3600 * 1000L)
+                    now >= targetReminderTime &&
+                        appointmentTime >= (now - ReminderScheduler.EXPIRY_GRACE_MS) &&
+                        ReminderScheduler.evaluateSendEligibility(appt, reminderHours, now) is SendEligibility.Eligible
                 }
             }
 
@@ -258,82 +262,6 @@ class SyncService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(pendingIntent)
             .build()
-    }
-
-    private fun parseAppointmentDateTime(dateStr: String, timeStr: String): Date? {
-        val cleanDate = dateStr.trim()
-        val cleanTime = timeStr.trim().ifEmpty { "09:00" }
-        val formats = listOf(
-            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd-MM-yyyy HH:mm", Locale.getDefault()),
-            SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()),
-            SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-        )
-        for (f in formats) {
-            try {
-                val d = f.parse("$cleanDate $cleanTime")
-                if (d != null) return d
-            } catch (_: Exception) {}
-        }
-        return null
-    }
-
-    private fun scheduleExactReminders(id: Int, dateRdv: String, heureRdv: String) {
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val prefs = getSharedPreferences("docpocket_prefs", Context.MODE_PRIVATE)
-        val reminderHours = prefs.getInt("reminder_hours", 48).toLong()
-
-        val intent = Intent(this, SmsAlarmReceiver::class.java).apply {
-            putExtra("appointment_id", id)
-        }
-
-        val pendingIntent = PendingIntent.getBroadcast(
-            this,
-            id,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
-        )
-
-        alarmManager.cancel(pendingIntent)
-
-        try {
-            val appointmentDate = parseAppointmentDateTime(dateRdv, heureRdv) ?: return
-            val currentTime = System.currentTimeMillis()
-            val appointmentTime = appointmentDate.time
-
-            if (appointmentTime <= currentTime) {
-                // RDV déjà dans le passé : interdiction formelle de programmer une alarme
-                return
-            }
-
-            val timeReminder = appointmentTime - (reminderHours * 60 * 60 * 1000L)
-            val targetAlarmTime = if (timeReminder > currentTime) {
-                timeReminder
-            } else {
-                appointmentTime
-            }
-
-            val showIntent = PendingIntent.getActivity(
-                this,
-                0,
-                Intent(this, MainActivity::class.java),
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
-            )
-            try {
-                val alarmClockInfo = AlarmManager.AlarmClockInfo(targetAlarmTime, showIntent)
-                alarmManager.setAlarmClock(alarmClockInfo, pendingIntent)
-                Log.d(TAG, "setAlarmClock programmé pour RDV #$id le ${Date(targetAlarmTime)}")
-            } catch (e: Exception) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, targetAlarmTime, pendingIntent)
-                } else {
-                    alarmManager.setExact(AlarmManager.RTC_WAKEUP, targetAlarmTime, pendingIntent)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Erreur programmation alarme: ${e.message}", e)
-        }
     }
 
     override fun onDestroy() {
