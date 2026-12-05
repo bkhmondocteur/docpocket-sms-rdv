@@ -96,6 +96,20 @@ object FirebaseSyncManager {
                 .ifBlank { rawDoctorName }
             val doctorId = getDoctorId(context)
             val actualKey = if (licenseKey.isNotBlank()) licenseKey else (prefs.getString("license_key", "") ?: "")
+            val nowMs = System.currentTimeMillis()
+
+            // Économie quota gratuit : ne pas réécrire Firestore/RTDB à chaque ouverture si rien n'a changé depuis < 24h
+            val lastToken = prefs.getString("last_synced_fcm_token", "") ?: ""
+            val lastDocId = prefs.getString("last_synced_doctor_id", "") ?: ""
+            val lastSyncAt = prefs.getLong("last_synced_device_at", 0L)
+            val effectiveToken = token.ifBlank { lastToken }
+            if (!isNewActivation &&
+                doctorId == lastDocId &&
+                effectiveToken == lastToken &&
+                (nowMs - lastSyncAt) < 24 * 3600_000L
+            ) {
+                return
+            }
 
             val deviceData = hashMapOf<String, Any>(
                 "doctorId" to doctorId,
@@ -122,6 +136,11 @@ object FirebaseSyncManager {
             db.collection(COLLECTION_DEVICES).document(doctorId)
                 .set(deviceData, SetOptions.merge())
                 .addOnSuccessListener {
+                    prefs.edit()
+                        .putString("last_synced_fcm_token", effectiveToken)
+                        .putString("last_synced_doctor_id", doctorId)
+                        .putLong("last_synced_device_at", nowMs)
+                        .apply()
                     Log.i(TAG, "Profil FCM Dr $cleanDisplayName ($doctorId) synchronisé avec Firestore !")
                 }
                 .addOnFailureListener { e ->
@@ -214,7 +233,7 @@ object FirebaseSyncManager {
     }
 
     /**
-     * Met à jour le statut du SMS dans RTDB (et Firestore si présent) dès qu'il est envoyé.
+     * Met à jour le statut du SMS dans RTDB uniquement (0 écriture Firestore consommée).
      */
     fun markSmsSentInCloud(docKey: String) {
         try {
@@ -227,13 +246,6 @@ object FirebaseSyncManager {
                 }
                 sendJsonToApi(API_APPOINTMENTS_URL, "PATCH", payload)
             }
-            val db = FirebaseFirestore.getInstance()
-            db.collection(COLLECTION_APPOINTMENTS).document(docKey)
-                .update(
-                    "smsEnvoye", true,
-                    "sentAt", System.currentTimeMillis(),
-                    "reminderTimestamp", 0L
-                )
         } catch (e: Exception) {
             Log.w(TAG, "Erreur markSmsSentInCloud: ${e.message}")
         }

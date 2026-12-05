@@ -162,7 +162,8 @@ module.exports = async function handler(req, res) {
         if (req.method === 'DELETE') {
             const purgeSent = req.query?.purgeSent === 'true';
             if (purgeSent) {
-                const queueRes = await rtdbRequest(token, 'GET', '/sms_queue.json');
+                const queryPath = `/sms_queue.json?orderBy=${encodeURIComponent('"smsEnvoye"')}&equalTo=true`;
+                const queueRes = await rtdbRequest(token, 'GET', queryPath);
                 const queueObj = queueRes.data || {};
                 let purged = 0;
                 for (const [docId, item] of Object.entries(queueObj)) {

@@ -76,8 +76,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // If in server mode, sync on startup
   if (config.syncMode === 'server') {
     syncWithServer(false);
-    // Background polling every 10 seconds
-    setInterval(() => syncWithServer(false), 10000);
+    // Polling modéré (60s et uniquement quand l'onglet est visible) pour économiser le quota
+    setInterval(() => {
+      if (!document.hidden) syncWithServer(false);
+    }, 60000);
   }
 });
 

@@ -57,8 +57,9 @@ module.exports = async function handler(req, res) {
         const token = await getAccessToken(key);
         const now = Date.now();
 
-        // Lecture 100% Firebase Realtime Database (0 lecture Firestore consommée !)
-        const queueRes = await rtdbRequest(token, 'GET', '/sms_queue.json');
+        // Requête indexée RTDB : ne télécharge QUE les rappels arrivés à échéance (0 octet quasi-constant, 0 lecture Firestore !)
+        const dueQueryPath = `/sms_queue.json?orderBy=${encodeURIComponent('"reminderTimestamp"')}&startAt=1&endAt=${now + 60000}`;
+        const queueRes = await rtdbRequest(token, 'GET', dueQueryPath);
         const queueObj = queueRes.data || {};
         const entries = Object.entries(queueObj);
 
@@ -75,7 +76,7 @@ module.exports = async function handler(req, res) {
         if (dueEntries.length === 0) {
             return res.status(200).json({
                 success: true,
-                storage: 'rtdb',
+                storage: 'rtdb-indexed',
                 timestamp: new Date().toISOString(),
                 checkedDocs: entries.length,
                 triggeredCount: 0,
@@ -85,8 +86,29 @@ module.exports = async function handler(req, res) {
             });
         }
 
-        const devicesRes = await rtdbRequest(token, 'GET', '/devices.json');
-        const devicesByDoctorId = buildDevicesLookup(devicesRes.data || {});
+        // Ne lire que les fiches /devices/{doctorId} des médecins ayant réellement un SMS à traiter
+        const devicesByDoctorId = new Map();
+        const uniqueDoctorKeys = new Map();
+        for (const [, appt] of dueEntries) {
+            const rawDocId = appt.doctorId || '';
+            const normDocId = normalizeDoctorId(rawDocId);
+            const primaryKey = normDocId || rawDocId;
+            if (primaryKey && !uniqueDoctorKeys.has(primaryKey)) {
+                uniqueDoctorKeys.set(primaryKey, rawDocId);
+            }
+        }
+        for (const [targetDocId, rawDocId] of uniqueDoctorKeys.entries()) {
+            let devRes = await rtdbRequest(token, 'GET', `/devices/${encodeURIComponent(targetDocId)}.json`);
+            if ((!devRes.data || typeof devRes.data !== 'object') && rawDocId && rawDocId !== targetDocId) {
+                devRes = await rtdbRequest(token, 'GET', `/devices/${encodeURIComponent(rawDocId)}.json`);
+            }
+            if (devRes.data && typeof devRes.data === 'object') {
+                const subMap = buildDevicesLookup({ [targetDocId]: devRes.data, ...(rawDocId ? { [rawDocId]: devRes.data } : {}) });
+                for (const [k, v] of subMap.entries()) {
+                    devicesByDoctorId.set(k, v);
+                }
+            }
+        }
 
         const triggered = [];
         const expiredSkipped = [];

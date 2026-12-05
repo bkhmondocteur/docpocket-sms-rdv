@@ -297,9 +297,16 @@ object BackupManager {
     private suspend fun saveCloudBackup(context: Context, jsonContent: String, isAuto: Boolean, count: Int): Boolean {
         return try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            if (isAuto) {
+                val lastAutoCloudAt = prefs.getLong("last_auto_cloud_backup_time", 0L)
+                val lastAutoCloudCount = prefs.getInt("last_auto_cloud_backup_count", -1)
+                if ((now - lastAutoCloudAt) < 5 * 60_000L && lastAutoCloudCount == count) {
+                    return true
+                }
+            }
             val doctorId = FirebaseSyncManager.getDoctorId(context)
             val doctorName = prefs.getString("doctor_name", "Dr.") ?: "Dr."
-            val now = System.currentTimeMillis()
 
             val cloudData = hashMapOf(
                 "doctorId" to doctorId,
@@ -315,6 +322,12 @@ object BackupManager {
             db.collection("backups").document(doctorId)
                 .set(cloudData, SetOptions.merge())
                 .await()
+            if (isAuto) {
+                prefs.edit()
+                    .putLong("last_auto_cloud_backup_time", now)
+                    .putInt("last_auto_cloud_backup_count", count)
+                    .apply()
+            }
             true
         } catch (e: Exception) {
             Log.w(TAG, "Erreur saveCloudBackup: ${e.message}")

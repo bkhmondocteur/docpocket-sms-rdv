@@ -1,8 +1,8 @@
 {
-  "versionCode": 14,
-  "versionName": "1.0.5",
+  "versionCode": 15,
+  "versionName": "1.0.6",
   "releaseDate": "2026-12-05",
-  "changelog": "- 🛡️ Correction anti-collision d'ID entre base locale et push Cloud FCM\n- ⏰ Annulation complète des alarmes obsolètes lors de la suppression ou restauration de RDV\n- 🔒 Vérification stricte de date/heure et fenêtre H-48 avant tout déclenchement SMS",
-  "downloadUrl": "https://github.com/bkhmondocteur/docpocket-sms-rdv/releases/download/v1.0.5/DocPocket-SMS-RDV.apk",
-  "releaseUrl": "https://github.com/bkhmondocteur/docpocket-sms-rdv/releases/tag/v1.0.5"
+  "changelog": "- 📉 Mode Ultra-Économe Firebase gratuit : suppression des écritures Firestore redondantes et cache 24h du profil FCM\n- 🛡️ Anti-collision d'ID & garde stricte H-48 inclus (v1.0.5 + optimisation quota)",
+  "downloadUrl": "https://github.com/bkhmondocteur/docpocket-sms-rdv/releases/download/v1.0.6/DocPocket-SMS-RDV.apk",
+  "releaseUrl": "https://github.com/bkhmondocteur/docpocket-sms-rdv/releases/tag/v1.0.6"
 }
